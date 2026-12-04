@@ -67,6 +67,21 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: true
+          body: |
+            ### First Launch (macOS Gatekeeper Guide)
+            Because MicMirror is an independent open-source project without a paid corporate Apple certificate, macOS will show a security message on first launch (*"Apple could not verify MicMirror..."*):
+
+            * **How to open it (one-time only):**
+              1. Open your **Applications** folder in Finder.
+              2. **Right-click** (or hold `Control` and click) on **MicMirror**.
+              3. Click **Open** from the context menu.
+              4. Click **Open** in the confirmation prompt.
+              *(Alternatively, go to **System Settings ➔ Privacy & Security**, scroll to Security, and click **Open Anyway**).*
+
+            ### Grant Microphone Permission
+            On initial launch, macOS will ask for permission to access the **Microphone**. Click **OK** so MicMirror can capture your voice and loop it to your headphones in real time.
+
+            ---
           files: |
             target/release/MicMirror-macos-arm64.dmg
             target/release/MicMirror-macos-arm64.dmg.sha256
