@@ -1,7 +1,7 @@
 use crate::reverb::Freeverb;
 use anyhow::{anyhow, Context, Result};
 use coreaudio_sys as sys;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::ffi::CStr;
 use std::mem;
@@ -18,6 +18,18 @@ const MAX_FRAMES_PER_SLICE: u32 = 4096;
 const MAX_CHANNELS: u32 = 32;
 const RENDER_ERROR_THRESHOLD: u32 = 50;
 const GAIN_RAMP_STEP: f32 = 1.0 / 64.0;
+
+// 3-Tier Automatic Latency Lock parameters
+const SILENCE_THRESHOLD: f32 = 0.004; // ~ -48 dBFS
+const SILENCE_HOLD_SECONDS: f64 = 0.30; // 300 ms quiet before Tier 1 resync
+const SILENCE_DRIFT_TRIGGER_FRAMES: usize = 8; // ~0.17 ms excess at 48 kHz
+const SERVO_DEADBAND_FRAMES: f32 = 16.0; // +/-0.33 ms bit-exact 1.0x zone
+const SERVO_KP: f64 = 0.00004;
+const SERVO_MIN_RATE: f64 = 0.997; // -0.3% (~ -5 cents)
+const SERVO_MAX_RATE: f64 = 1.003; // +0.3% (~ +5 cents)
+const EMA_ALPHA: f32 = 0.02;
+const CROSSFADE_MAX_FRAMES: usize = 64;
+const SILENCE_CROSSFADE_FRAMES: usize = 32;
 
 // (Input frames, Output frames)
 pub const BUFFER_PRESETS: [(u32, u32); 7] = [
@@ -534,6 +546,13 @@ impl AudioWorker {
                     in_err, out_err
                 );
                 needs_refresh = true;
+            }
+            let (resyncs, snaps, underruns) = out_unit.latency_stats();
+            if resyncs > 0 || snaps > 0 || underruns > 0 {
+                debug!(
+                    "Latency lock stats: silence_resyncs={}, spike_snaps={}, underruns={}",
+                    resyncs, snaps, underruns
+                );
             }
         }
 
@@ -1187,17 +1206,232 @@ unsafe extern "C" fn input_render_callback(
     0
 }
 
+/// Lock-free, zero-allocation 3-Tier Automatic Latency Lock:
+/// - Tier 1: Silence-gated instant resync (when mic + reverb stay < -48 dBFS for >= 300 ms)
+/// - Tier 2: Continuous micro-drift PI linear resampler (bit-exact 1.0x inside deadband)
+/// - Tier 3: Crossfaded emergency spike snap (prevents runaway queue without starving req_frames)
+struct LatencyController {
+    target_post_pop: usize,
+    max_post_pop: usize,
+    silence_hold_frames: usize,
+    quiet_frames: usize,
+    ema_post_pop: f32,
+    ema_initialized: bool,
+    playback_rate: f64,
+    frac_pos: f64,
+    prev_frame: [f32; 2],
+    curr_frame: [f32; 2],
+    has_curr: bool,
+    xfade_old: [[f32; 2]; CROSSFADE_MAX_FRAMES],
+    xfade_len: usize,
+    xfade_idx: usize,
+    silence_resyncs: u32,
+    spike_snaps: u32,
+    underruns: u32,
+}
+
+impl LatencyController {
+    fn new(target_in_frames: usize, sample_rate: f64) -> Self {
+        let valid_rate = if sample_rate.is_finite() {
+            sample_rate.clamp(8_000.0, 384_000.0)
+        } else {
+            48_000.0
+        };
+        let target_post_pop = target_in_frames.clamp(16, 48);
+        let max_post_pop = (target_in_frames * 2 + 192).min(RING_BUFFER_CAPACITY_FRAMES / 2);
+        let silence_hold_frames = ((valid_rate * SILENCE_HOLD_SECONDS).round() as usize).max(64);
+
+        Self {
+            target_post_pop,
+            max_post_pop,
+            silence_hold_frames,
+            quiet_frames: 0,
+            ema_post_pop: target_post_pop as f32,
+            ema_initialized: false,
+            playback_rate: 1.0,
+            frac_pos: 0.0,
+            prev_frame: [0.0, 0.0],
+            curr_frame: [0.0, 0.0],
+            has_curr: false,
+            xfade_old: [[0.0, 0.0]; CROSSFADE_MAX_FRAMES],
+            xfade_len: 0,
+            xfade_idx: 0,
+            silence_resyncs: 0,
+            spike_snaps: 0,
+            underruns: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.quiet_frames = 0;
+        self.ema_post_pop = self.target_post_pop as f32;
+        self.ema_initialized = false;
+        self.playback_rate = 1.0;
+        self.frac_pos = 0.0;
+        self.prev_frame = [0.0, 0.0];
+        self.curr_frame = [0.0, 0.0];
+        self.has_curr = false;
+        self.xfade_len = 0;
+        self.xfade_idx = 0;
+    }
+
+    fn trim_with_crossfade(
+        &mut self,
+        consumer: &mut Consumer<[f32; 2]>,
+        excess: usize,
+        max_xfade: usize,
+    ) {
+        let xfade_len = max_xfade.min(excess).min(CROSSFADE_MAX_FRAMES);
+        for slot in &mut self.xfade_old[..xfade_len] {
+            *slot = consumer.pop().unwrap_or([0.0, 0.0]);
+        }
+        let skip = excess.saturating_sub(xfade_len);
+        if skip > 0 {
+            let avail = consumer.slots().min(skip);
+            if avail > 0 {
+                if let Ok(chunk) = consumer.read_chunk(avail) {
+                    chunk.commit_all();
+                }
+            }
+        }
+        self.xfade_len = xfade_len;
+        self.xfade_idx = 0;
+        self.has_curr = false;
+        self.frac_pos = 0.0;
+        self.playback_rate = 1.0;
+        self.ema_post_pop = self.target_post_pop as f32;
+        self.ema_initialized = true;
+    }
+
+    fn begin_block(&mut self, consumer: &mut Consumer<[f32; 2]>, req_frames: usize) {
+        let slots = consumer.slots();
+        let post_pop_slots = slots.saturating_sub(req_frames);
+
+        if !self.ema_initialized {
+            self.ema_post_pop = post_pop_slots as f32;
+            self.ema_initialized = true;
+        } else {
+            self.ema_post_pop += EMA_ALPHA * ((post_pop_slots as f32) - self.ema_post_pop);
+        }
+
+        // Tier 3: Crossfaded emergency spike snap (leaves >= req_frames + target_post_pop)
+        if post_pop_slots > self.max_post_pop {
+            let excess = post_pop_slots - self.target_post_pop;
+            self.trim_with_crossfade(consumer, excess, CROSSFADE_MAX_FRAMES);
+            self.spike_snaps = self.spike_snaps.saturating_add(1);
+            return;
+        }
+
+        // Tier 1: Silence-gated instant resync (100% inaudible pause trim)
+        if self.quiet_frames >= self.silence_hold_frames
+            && post_pop_slots > self.target_post_pop + SILENCE_DRIFT_TRIGGER_FRAMES
+        {
+            let excess = post_pop_slots - self.target_post_pop;
+            self.trim_with_crossfade(consumer, excess, SILENCE_CROSSFADE_FRAMES);
+            self.silence_resyncs = self.silence_resyncs.saturating_add(1);
+            return;
+        }
+
+        // Tier 2: Continuous micro-drift PI linear resampler (bit-exact inside deadband)
+        let error = self.ema_post_pop - (self.target_post_pop as f32);
+        if error > SERVO_DEADBAND_FRAMES && post_pop_slots > 4 {
+            self.playback_rate = (1.0 + ((error - SERVO_DEADBAND_FRAMES) as f64) * SERVO_KP)
+                .clamp(1.0005, SERVO_MAX_RATE);
+        } else if error < -SERVO_DEADBAND_FRAMES {
+            self.playback_rate = (1.0 + ((error + SERVO_DEADBAND_FRAMES) as f64) * SERVO_KP)
+                .clamp(SERVO_MIN_RATE, 0.9995);
+        } else {
+            self.playback_rate = 1.0;
+        }
+    }
+
+    #[inline(always)]
+    fn pop_or_zero(&mut self, consumer: &mut Consumer<[f32; 2]>) -> [f32; 2] {
+        match consumer.pop() {
+            Ok(f) => f,
+            Err(_) => {
+                self.underruns = self.underruns.saturating_add(1);
+                [0.0, 0.0]
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn next_frame(&mut self, consumer: &mut Consumer<[f32; 2]>) -> [f32; 2] {
+        let mut out = if self.playback_rate == 1.0 && !self.has_curr {
+            // Bit-exact 1:1 passthrough fast path
+            let f = self.pop_or_zero(consumer);
+            self.prev_frame = f;
+            f
+        } else if self.playback_rate == 1.0 && self.has_curr && self.frac_pos < 0.002 {
+            // Smooth snap back into bit-exact 1:1 fast path with zero dropped/repeated samples
+            let f = self.curr_frame;
+            self.prev_frame = f;
+            self.has_curr = false;
+            self.frac_pos = 0.0;
+            f
+        } else {
+            if !self.has_curr {
+                self.curr_frame = self.pop_or_zero(consumer);
+                self.has_curr = true;
+                self.frac_pos = 0.0;
+            }
+
+            let step = if self.playback_rate == 1.0 {
+                if self.frac_pos < 0.5 {
+                    0.998
+                } else {
+                    1.002
+                }
+            } else {
+                self.playback_rate
+            };
+
+            self.frac_pos += step;
+            while self.frac_pos >= 1.0 {
+                self.prev_frame = self.curr_frame;
+                self.curr_frame = self.pop_or_zero(consumer);
+                self.frac_pos -= 1.0;
+            }
+
+            let t = self.frac_pos as f32;
+            [
+                self.prev_frame[0] + (self.curr_frame[0] - self.prev_frame[0]) * t,
+                self.prev_frame[1] + (self.curr_frame[1] - self.prev_frame[1]) * t,
+            ]
+        };
+
+        if self.xfade_idx < self.xfade_len {
+            let t = (self.xfade_idx + 1) as f32 / (self.xfade_len + 1) as f32;
+            let old = self.xfade_old[self.xfade_idx];
+            out[0] = old[0] * (1.0 - t) + out[0] * t;
+            out[1] = old[1] * (1.0 - t) + out[1] * t;
+            self.xfade_idx += 1;
+        }
+
+        if out[0].abs().max(out[1].abs()) < SILENCE_THRESHOLD {
+            self.quiet_frames = self.quiet_frames.saturating_add(1);
+        } else {
+            self.quiet_frames = 0;
+        }
+
+        out
+    }
+}
+
 struct OutputCallbackState {
     channels: usize,
-    target_in_frames: usize,
-    target_out_frames: usize,
     consumer: Consumer<[f32; 2]>,
     is_active: Arc<AtomicBool>,
     safety_lockout: Arc<AtomicBool>,
     output_started: Arc<AtomicBool>,
     stopping: AtomicBool,
     error_count: AtomicU32,
+    silence_resync_count: AtomicU32,
+    spike_snap_count: AtomicU32,
+    underrun_count: AtomicU32,
     gain_ramp: f32,
+    latency_ctrl: LatencyController,
 }
 
 struct HalOutputUnit {
@@ -1303,15 +1537,17 @@ impl HalOutputUnit {
 
             let state = Box::new(OutputCallbackState {
                 channels: channels as usize,
-                target_in_frames: target_in_frames as usize,
-                target_out_frames: target_out_frames as usize,
                 consumer,
                 is_active,
                 safety_lockout,
                 output_started,
                 stopping: AtomicBool::new(false),
                 error_count: AtomicU32::new(0),
+                silence_resync_count: AtomicU32::new(0),
+                spike_snap_count: AtomicU32::new(0),
+                underrun_count: AtomicU32::new(0),
                 gain_ramp: 0.0,
+                latency_ctrl: LatencyController::new(target_in_frames as usize, sample_rate),
             });
             let state_ptr = Box::into_raw(state);
 
@@ -1389,6 +1625,17 @@ impl HalOutputUnit {
     fn error_count(&self) -> u32 {
         unsafe { (*self.state_ptr).error_count.load(Ordering::Relaxed) }
     }
+
+    fn latency_stats(&self) -> (u32, u32, u32) {
+        unsafe {
+            let s = &*self.state_ptr;
+            (
+                s.silence_resync_count.load(Ordering::Relaxed),
+                s.spike_snap_count.load(Ordering::Relaxed),
+                s.underrun_count.load(Ordering::Relaxed),
+            )
+        }
+    }
 }
 
 impl Drop for HalOutputUnit {
@@ -1464,24 +1711,11 @@ unsafe extern "C" fn output_render_callback(
                 chunk.commit_all();
             }
         }
+        state.latency_ctrl.reset();
         return 0;
     }
 
     let req_frames = in_number_frames as usize;
-
-    // Anti-flanger latency cap: trim stale buildup if producer ran ahead
-    let max_queued = (state.target_in_frames + state.target_out_frames.max(req_frames) + 64)
-        .min(RING_BUFFER_CAPACITY_FRAMES - 64);
-    let current_slots = state.consumer.slots();
-    if current_slots > max_queued {
-        let discard = current_slots - state.target_in_frames.min(max_queued);
-        if discard > 0 {
-            if let Ok(chunk) = state.consumer.read_chunk(discard) {
-                chunk.commit_all();
-            }
-        }
-    }
-
     let ramp_target = if active { 1.0f32 } else { 0.0f32 };
 
     if num_buffers == 1 {
@@ -1494,6 +1728,14 @@ unsafe extern "C" fn output_render_callback(
         let max_frames_in_buf =
             (buf.mDataByteSize as usize) / (buf_channels * mem::size_of::<f32>());
         let frames_to_write = req_frames.min(max_frames_in_buf);
+        if frames_to_write == 0 {
+            return 0;
+        }
+
+        state
+            .latency_ctrl
+            .begin_block(&mut state.consumer, frames_to_write);
+
         let data =
             std::slice::from_raw_parts_mut(buf.mData as *mut f32, frames_to_write * buf_channels);
 
@@ -1504,7 +1746,7 @@ unsafe extern "C" fn output_render_callback(
                 state.gain_ramp = (state.gain_ramp - GAIN_RAMP_STEP).max(0.0);
             }
 
-            let [l, r] = state.consumer.pop().unwrap_or([0.0, 0.0]);
+            let [l, r] = state.latency_ctrl.next_frame(&mut state.consumer);
             let gain = state.gain_ramp;
             if buf_channels >= 2 {
                 frame[0] = l * gain;
@@ -1527,6 +1769,13 @@ unsafe extern "C" fn output_render_callback(
             let cap_frames = (buf.mDataByteSize as usize) / mem::size_of::<f32>();
             frames_to_write = frames_to_write.min(cap_frames);
         }
+        if frames_to_write == 0 {
+            return 0;
+        }
+
+        state
+            .latency_ctrl
+            .begin_block(&mut state.consumer, frames_to_write);
 
         for frame_idx in 0..frames_to_write {
             if state.gain_ramp < ramp_target {
@@ -1535,7 +1784,7 @@ unsafe extern "C" fn output_render_callback(
                 state.gain_ramp = (state.gain_ramp - GAIN_RAMP_STEP).max(0.0);
             }
 
-            let [l, r] = state.consumer.pop().unwrap_or([0.0, 0.0]);
+            let [l, r] = state.latency_ctrl.next_frame(&mut state.consumer);
             let gain = state.gain_ramp;
 
             let left_slice = std::slice::from_raw_parts_mut(
@@ -1557,6 +1806,16 @@ unsafe extern "C" fn output_render_callback(
             }
         }
     }
+
+    state
+        .silence_resync_count
+        .store(state.latency_ctrl.silence_resyncs, Ordering::Relaxed);
+    state
+        .spike_snap_count
+        .store(state.latency_ctrl.spike_snaps, Ordering::Relaxed);
+    state
+        .underrun_count
+        .store(state.latency_ctrl.underruns, Ordering::Relaxed);
 
     0
 }
@@ -2068,5 +2327,178 @@ mod tests {
         engine.begin_shutdown();
         let finished = engine.wait_shutdown(Duration::from_secs(2));
         assert!(finished, "AudioEngine shutdown must complete within 2 seconds");
+    }
+
+    #[test]
+    fn test_silence_gated_resync_trims_without_starving() {
+        let (mut prod, mut cons) = RingBuffer::<[f32; 2]>::new(RING_BUFFER_CAPACITY_FRAMES);
+        let mut ctrl = LatencyController::new(32, 48_000.0);
+
+        // Pre-load 180 excess quiet frames (~3.75 ms drift; loop pushes 128 before begin_block)
+        for _ in 0..180 {
+            prod.push([0.0005, 0.0005]).unwrap();
+        }
+
+        // Simulate 400 ms of quiet 128-frame callbacks (150 * 128 = 19,200 frames)
+        for _ in 0..150 {
+            for _ in 0..128 {
+                prod.push([0.0005, 0.0005]).unwrap();
+            }
+            ctrl.begin_block(&mut cons, 128);
+            for _ in 0..128 {
+                let out = ctrl.next_frame(&mut cons);
+                assert!(out[0].is_finite() && out[1].is_finite());
+            }
+        }
+
+        assert!(
+            ctrl.silence_resyncs >= 1,
+            "Expected Tier 1 silence-gated resync to trigger after 300ms quiet"
+        );
+        assert_eq!(ctrl.underruns, 0, "Trim must never starve req_frames");
+        assert!(
+            cons.slots() <= ctrl.target_post_pop + 8,
+            "Expected queue trimmed near target {}, got {}",
+            ctrl.target_post_pop,
+            cons.slots()
+        );
+    }
+
+    #[test]
+    fn test_silence_gate_suppressed_during_speech_and_servo_converges() {
+        let (mut prod, mut cons) = RingBuffer::<[f32; 2]>::new(RING_BUFFER_CAPACITY_FRAMES);
+        let mut ctrl = LatencyController::new(32, 48_000.0);
+        let mut phase = 0.0f64;
+        let omega = 2.0 * std::f64::consts::PI * 440.0 / 48_000.0;
+
+        let mut next_sine = || {
+            let s = (phase.sin() * 0.2) as f32;
+            phase += omega;
+            [s, s]
+        };
+
+        // Pre-load 120 excess active frames (~2.5 ms drift; loop pushes 128 before begin_block)
+        for _ in 0..120 {
+            prod.push(next_sine()).unwrap();
+        }
+
+        let mut prev_out = 0.0f32;
+        let mut max_delta = 0.0f32;
+
+        // Run ~3 seconds of continuous speech callbacks
+        for block in 0..1125 {
+            for _ in 0..128 {
+                prod.push(next_sine()).unwrap();
+            }
+            ctrl.begin_block(&mut cons, 128);
+            for i in 0..128 {
+                let out = ctrl.next_frame(&mut cons);
+                if block > 0 || i > 0 {
+                    max_delta = max_delta.max((out[0] - prev_out).abs());
+                }
+                prev_out = out[0];
+            }
+        }
+
+        assert_eq!(
+            ctrl.silence_resyncs, 0,
+            "Silence gate must not trigger during active speech"
+        );
+        assert_eq!(ctrl.spike_snaps, 0);
+        assert_eq!(ctrl.underruns, 0);
+        assert!(
+            cons.slots() <= ctrl.target_post_pop + 20,
+            "Tier 2 servo failed to converge: remaining slots = {}, target = {}",
+            cons.slots(),
+            ctrl.target_post_pop
+        );
+        assert!(
+            max_delta < 0.03,
+            "Expected click-free waveform during servo convergence, got max_delta={}",
+            max_delta
+        );
+    }
+
+    #[test]
+    fn test_continuous_clock_drift_50ppm_stays_locked() {
+        let (mut prod, mut cons) = RingBuffer::<[f32; 2]>::new(RING_BUFFER_CAPACITY_FRAMES);
+        let mut ctrl = LatencyController::new(32, 48_000.0);
+        let mut phase = 0.0f64;
+        let omega = 2.0 * std::f64::consts::PI * 330.0 / 48_000.0;
+
+        let mut next_sine = || {
+            let s = (phase.sin() * 0.25) as f32;
+            phase += omega;
+            [s, s]
+        };
+
+        // Initial cushion = target_post_pop (32 frames)
+        for _ in 0..ctrl.target_post_pop {
+            prod.push(next_sine()).unwrap();
+        }
+
+        // Simulate 5 minutes (14,400,000 frames) with +50 ppm producer skew (+1 frame every 20,000 frames)
+        let mut produced_counter: usize = 0;
+        let mut max_slots_seen: usize = 0;
+
+        for _ in 0..112_500 {
+            for _ in 0..128 {
+                prod.push(next_sine()).unwrap();
+                produced_counter += 1;
+                if produced_counter.is_multiple_of(20_000) {
+                    prod.push(next_sine()).unwrap();
+                }
+            }
+            ctrl.begin_block(&mut cons, 128);
+            for _ in 0..128 {
+                let _ = ctrl.next_frame(&mut cons);
+            }
+            max_slots_seen = max_slots_seen.max(cons.slots());
+        }
+
+        assert_eq!(ctrl.underruns, 0);
+        assert_eq!(ctrl.spike_snaps, 0);
+        assert_eq!(ctrl.silence_resyncs, 0);
+        assert!(
+            max_slots_seen <= ctrl.target_post_pop + 45,
+            "50ppm drift escaped lock: max_slots_seen={}, target={}",
+            max_slots_seen,
+            ctrl.target_post_pop
+        );
+    }
+
+    #[test]
+    fn test_emergency_spike_snap_crossfades_cleanly() {
+        let (mut prod, mut cons) = RingBuffer::<[f32; 2]>::new(RING_BUFFER_CAPACITY_FRAMES);
+        let mut ctrl = LatencyController::new(32, 48_000.0);
+        let omega = 2.0 * std::f64::consts::PI * 440.0 / 48_000.0;
+
+        // Inject 128 + 800 frame backlog spike
+        for i in 0..(128 + 800) {
+            let s = ((i as f64 * omega).sin() * 0.3) as f32;
+            prod.push([s, s]).unwrap();
+        }
+
+        ctrl.begin_block(&mut cons, 128);
+        let mut max_delta = 0.0f32;
+        let mut prev = 0.0f32;
+        for i in 0..128 {
+            let out = ctrl.next_frame(&mut cons);
+            assert!(out[0].is_finite() && out[1].is_finite());
+            assert!(out[0].abs() <= 0.35 && out[1].abs() <= 0.35);
+            if i > 0 {
+                max_delta = max_delta.max((out[0] - prev).abs());
+            }
+            prev = out[0];
+        }
+
+        assert_eq!(ctrl.spike_snaps, 1);
+        assert_eq!(ctrl.underruns, 0);
+        assert_eq!(cons.slots(), ctrl.target_post_pop);
+        assert!(
+            max_delta < 0.05,
+            "Crossfaded spike snap produced large step: {}",
+            max_delta
+        );
     }
 }
