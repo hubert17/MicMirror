@@ -7,7 +7,6 @@ description = "Ultra-low latency real-time microphone sidetone for Apple Silicon
 readme = "README.md"
 
 [dependencies]
-cpal = "0.15"
 coreaudio-sys = "0.2"
 rtrb = "0.3"
 anyhow = "1.0"

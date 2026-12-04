@@ -1,5 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#include <math.h>
+#include <unistd.h>
 #include "ui_bridge.h"
 
 // Buffer presets: (Input frames, Output frames, Description)
@@ -19,13 +21,13 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     {256, 512, "Stability"}
 };
 
-// Custom Apple-style switch with guaranteed, persistent vibrant systemGreenColor when ON
+// Custom Apple-style switch with explicit layer-hosting and persistent systemGreenColor when ON
 @interface GreenSwitch : NSControl
 @property (nonatomic, strong) CALayer *trackLayer;
 @property (nonatomic, strong) CALayer *thumbLayer;
 @property (nonatomic, assign) NSControlStateValue state;
 @property (nonatomic, assign) BOOL isLocked;
-- (void)updateColorsAnimated:(BOOL)animated;
+- (void)updateSwitchAnimated:(BOOL)animated;
 @end
 
 @implementation GreenSwitch
@@ -35,6 +37,10 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     if (self) {
         _state = NSControlStateValueOff;
         _isLocked = NO;
+
+        // Explicit layer-hosting so AppKit never swaps out self.layer
+        CALayer *rootLayer = [CALayer layer];
+        self.layer = rootLayer;
         self.wantsLayer = YES;
 
         CGFloat width = frameRect.size.width;
@@ -45,7 +51,7 @@ static const BufferPreset BUFFER_PRESETS[7] = {
         _trackLayer.frame = CGRectMake(0, 0, width, height);
         _trackLayer.cornerRadius = corner;
         _trackLayer.backgroundColor = [NSColor quaternaryLabelColor].CGColor;
-        [self.layer addSublayer:_trackLayer];
+        [rootLayer addSublayer:_trackLayer];
 
         CGFloat thumbSize = height - 4.0;
         _thumbLayer = [CALayer layer];
@@ -56,22 +62,51 @@ static const BufferPreset BUFFER_PRESETS[7] = {
         _thumbLayer.shadowOpacity = 0.25;
         _thumbLayer.shadowOffset = CGSizeMake(0, -1);
         _thumbLayer.shadowRadius = 1.5;
-        [self.layer addSublayer:_thumbLayer];
+        [rootLayer addSublayer:_thumbLayer];
     }
     return self;
 }
 
 - (void)setState:(NSControlStateValue)state {
     _state = state;
-    [self updateColorsAnimated:NO];
+    [self updateSwitchAnimated:NO];
 }
 
-- (void)updateColorsAnimated:(BOOL)animated {
+- (void)setEnabled:(BOOL)enabled {
+    [super setEnabled:enabled];
+    [self updateAppearanceColorsAnimated:NO];
+}
+
+- (void)setIsLocked:(BOOL)isLocked {
+    _isLocked = isLocked;
+    [self updateAppearanceColorsAnimated:NO];
+}
+
+- (void)updateThumbGeometryAnimated:(BOOL)animated {
     BOOL on = (self.state == NSControlStateValueOn);
     CGFloat height = self.bounds.size.height;
     CGFloat width = self.bounds.size.width;
+    if (height <= 4.0 || width <= 4.0) return;
+
     CGFloat thumbSize = height - 4.0;
     CGFloat targetX = on ? (width - thumbSize - 2.0) : 2.0;
+
+    [CATransaction begin];
+    if (animated) {
+        [CATransaction setAnimationDuration:0.2];
+        [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]];
+    } else {
+        [CATransaction setDisableActions:YES];
+    }
+    self.trackLayer.frame = CGRectMake(0, 0, width, height);
+    self.trackLayer.cornerRadius = height / 2.0;
+    self.thumbLayer.frame = CGRectMake(targetX, 2.0, thumbSize, thumbSize);
+    self.thumbLayer.cornerRadius = thumbSize / 2.0;
+    [CATransaction commit];
+}
+
+- (void)updateAppearanceColorsAnimated:(BOOL)animated {
+    BOOL on = (self.state == NSControlStateValueOn);
 
     __block CGColorRef targetTrackColor = NULL;
     [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
@@ -91,7 +126,6 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     } else {
         [CATransaction setDisableActions:YES];
     }
-    self.thumbLayer.frame = CGRectMake(targetX, 2.0, thumbSize, thumbSize);
     self.trackLayer.backgroundColor = targetTrackColor;
     [CATransaction commit];
 
@@ -100,24 +134,37 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     }
 }
 
+- (void)updateSwitchAnimated:(BOOL)animated {
+    [self updateThumbGeometryAnimated:animated];
+    [self updateAppearanceColorsAnimated:animated];
+}
+
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
-    [self updateColorsAnimated:NO];
+    [self updateSwitchAnimated:NO];
+}
+
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self updateAppearanceColorsAnimated:NO];
 }
 
 - (void)layout {
     [super layout];
-    [self updateColorsAnimated:NO];
+    // Geometry only inside -layout; never perform appearance drawing lookups here
+    [self updateThumbGeometryAnimated:NO];
 }
 
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
     return YES;
 }
 
 - (void)mouseDown:(NSEvent *)event {
+    (void)event;
     if (!self.isEnabled || self.isLocked) return;
     _state = (_state == NSControlStateValueOn) ? NSControlStateValueOff : NSControlStateValueOn;
-    [self updateColorsAnimated:YES];
+    [self updateSwitchAnimated:YES];
 
     [self sendAction:self.action to:self.target];
 }
@@ -151,7 +198,16 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 }
 
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
     return YES;
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    [super viewWillMoveToWindow:newWindow];
+    if (self.isHovered) {
+        self.isHovered = NO;
+        [self setNeedsDisplay:YES];
+    }
 }
 
 - (void)updateTrackingAreas {
@@ -165,16 +221,19 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 }
 
 - (void)mouseEntered:(NSEvent *)event {
+    (void)event;
     self.isHovered = YES;
     [self setNeedsDisplay:YES];
 }
 
 - (void)mouseExited:(NSEvent *)event {
+    (void)event;
     self.isHovered = NO;
     [self setNeedsDisplay:YES];
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
     if (self.isHovered || self.isHighlighted) {
         [[NSColor controlAccentColor] setFill];
         NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:5.0 yRadius:5.0];
@@ -212,6 +271,7 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 @implementation MicMirrorPopoverViewController
 
 - (void)cancelOperation:(id)sender {
+    (void)sender;
     if (self.onCancel) {
         self.onCancel();
     }
@@ -242,7 +302,12 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 @property (nonatomic, strong) NSSlider *reverbSlider;
 @property (nonatomic, strong) NSTextField *reverbLabel;
 @property (nonatomic, strong) NSTextField *statusLabel;
-@property (nonatomic, strong) NSTimer *pollTimer;
+@property (nonatomic, strong) PopoverRowButton *aboutButton;
+@property (nonatomic, strong) PopoverRowButton *quitButton;
+@property (nonatomic, strong) NSImage *activeStatusImage;
+@property (nonatomic, strong) NSImage *inactiveStatusImage;
+@property (nonatomic, copy) dispatch_block_t pendingPresetBlock;
+@property (nonatomic, assign) int lastCommittedPresetIdx;
 @property (nonatomic, assign) AppCallbacks callbacks;
 @property (nonatomic, assign) BOOL isLocked;
 @property (nonatomic, assign) BOOL isActive;
@@ -260,32 +325,49 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     self = [super init];
     if (self) {
         _callbacks = callbacks;
-        _isLocked = NO;
+        _isLocked = YES;
         _isActive = initialActive;
         _isQuitting = NO;
-        _currentDeviceDisplayName = @"3.5mm Headphone Jack";
+        _lastCommittedPresetIdx = (presetIdx <= 6) ? (int)presetIdx : 2;
+        _currentDeviceDisplayName = @"";
+
+        _activeStatusImage = [self createStatusBarBadgeImageActive:YES];
+        _inactiveStatusImage = [self createStatusBarBadgeImageActive:NO];
 
         [self setupUIWithPresetIndex:presetIdx initialVol:initialVol initialWet:initialWet active:initialActive];
 
-        // Periodic timer on Main RunLoop to poll headphone connection state (1 Hz)
-        _pollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
-                                                      target:self
-                                                    selector:@selector(pollTimerFired:)
-                                                    userInfo:nil
-                                                     repeats:YES];
+        // Subscribe to macOS sleep/wake so CoreAudio streams pause and re-sync cleanly
+        NSNotificationCenter *wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
+        [wsCenter addObserver:self
+                     selector:@selector(handleSystemWillSleep:)
+                         name:NSWorkspaceWillSleepNotification
+                       object:nil];
+        [wsCenter addObserver:self
+                     selector:@selector(handleSystemDidWake:)
+                         name:NSWorkspaceDidWakeNotification
+                       object:nil];
     }
     return self;
 }
 
-- (void)pollTimerFired:(NSTimer *)timer {
+- (void)handleSystemWillSleep:(NSNotification *)notification {
+    (void)notification;
     if (self.isQuitting) return;
-    if (self.callbacks.on_poll_devices) {
-        self.callbacks.on_poll_devices();
+    if (self.callbacks.on_system_sleep) {
+        self.callbacks.on_system_sleep();
+    }
+}
+
+- (void)handleSystemDidWake:(NSNotification *)notification {
+    (void)notification;
+    if (self.isQuitting) return;
+    if (self.callbacks.on_system_wake) {
+        self.callbacks.on_system_wake();
     }
 }
 
 - (NSString *)formatReverbLabel:(float)val {
-    int pct = (int)(val * 100.0f);
+    int pct = (int)lroundf(val * 100.0f);
     if (pct <= 0) {
         return @"Vocal Reverb: Off";
     } else if (pct < 25) {
@@ -303,48 +385,46 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 
 - (NSImage *)createStatusBarBadgeImageActive:(BOOL)active {
     NSSize size = NSMakeSize(22.0, 22.0);
+
+    NSImage *baseSymbol = [NSImage imageWithSystemSymbolName:@"headphones" accessibilityDescription:@"MicMirror"];
+    if (!baseSymbol) {
+        baseSymbol = [NSImage imageWithSystemSymbolName:@"waveform.and.mic" accessibilityDescription:@"MicMirror"];
+    }
+    NSImage *configuredSymbol = nil;
+    if (baseSymbol) {
+        NSImageSymbolConfiguration *sizeCfg = [NSImageSymbolConfiguration configurationWithPointSize:12.0 weight:NSFontWeightMedium];
+        NSImageSymbolConfiguration *colorCfg = [NSImageSymbolConfiguration configurationWithPaletteColors:@[[NSColor whiteColor]]];
+        NSImageSymbolConfiguration *combined = [sizeCfg configurationByApplyingConfiguration:colorCfg];
+        configuredSymbol = [baseSymbol imageWithSymbolConfiguration:combined] ?: baseSymbol;
+    }
+
     NSImage *image = [NSImage imageWithSize:size flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
-        // Draw squircle / rounded rect background
         NSRect bgRect = NSInsetRect(dstRect, 1.0, 1.0);
         NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:bgRect xRadius:6.0 yRadius:6.0];
 
         if (active) {
-            // Vibrant electric purple (#8A2BE2 / Apple systemPurpleColor)
             NSColor *purpleColor = [NSColor colorWithCalibratedRed:0.58 green:0.20 blue:0.92 alpha:1.0];
             [purpleColor setFill];
         } else {
-            // Muted neutral gray for inactive/off
             NSColor *grayColor = [NSColor colorWithCalibratedWhite:0.45 alpha:0.65];
             [grayColor setFill];
         }
         [path fill];
 
-        // Draw white "headphones" SF Symbol inside
-        NSImage *symbol = [NSImage imageWithSystemSymbolName:@"headphones" accessibilityDescription:@"MicMirror"];
-        if (!symbol) {
-            symbol = [NSImage imageWithSystemSymbolName:@"waveform.and.mic" accessibilityDescription:@"MicMirror"];
-        }
-
-        if (symbol) {
-            NSRect symbolRect = NSMakeRect(3.5, 3.5, 15.0, 15.0);
-            NSImageRep *rep = [symbol bestRepresentationForRect:symbolRect context:nil hints:nil];
-            if (rep) {
-                // Tint symbol pure white
-                NSImage *tinted = [NSImage imageWithSize:symbolRect.size flipped:NO drawingHandler:^BOOL(NSRect r) {
-                    [symbol drawInRect:r fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
-                    [[NSColor whiteColor] setFill];
-                    NSRectFillUsingOperation(r, NSCompositingOperationSourceIn);
-                    return YES;
-                }];
-                [tinted drawInRect:symbolRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
-            } else {
-                [symbol drawInRect:symbolRect];
+        if (configuredSymbol) {
+            NSSize symSize = configuredSymbol.size;
+            CGFloat targetW = 14.0;
+            CGFloat targetH = (symSize.width > 0.0) ? (targetW * (symSize.height / symSize.width)) : 14.0;
+            if (targetH > 15.0) {
+                targetH = 15.0;
+                targetW = (symSize.height > 0.0) ? (targetH * (symSize.width / symSize.height)) : 14.0;
             }
+            NSRect symbolRect = NSMakeRect((size.width - targetW) * 0.5, (size.height - targetH) * 0.5, targetW, targetH);
+            [configuredSymbol drawInRect:symbolRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
         }
         return YES;
     }];
 
-    // Do NOT set template:YES, so the full rich purple color renders on the menu bar!
     image.template = NO;
     return image;
 }
@@ -353,9 +433,10 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     NSStatusBarButton *button = self.statusItem.button;
     if (button) {
         BOOL isFullyActive = self.isActive && !self.isLocked;
-        button.image = [self createStatusBarBadgeImageActive:isFullyActive];
+        button.image = isFullyActive ? self.activeStatusImage : self.inactiveStatusImage;
     }
 }
+
 - (NSString *)formatBufferLabel:(uint32_t)index {
     if (index > 6) index = 2;
     BufferPreset p = BUFFER_PRESETS[index];
@@ -363,7 +444,7 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 }
 
 - (void)setupUIWithPresetIndex:(uint32_t)presetIdx initialVol:(float)initialVol initialWet:(float)initialWet active:(BOOL)initialActive {
-    // 1. Status Bar Item (button click toggles NSPopover; no NSMenu HIToolbox grab)
+    // 1. Status Bar Item
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
     [self updateStatusItemIcon];
     NSStatusBarButton *button = self.statusItem.button;
@@ -384,7 +465,6 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     [containerView addSubview:cardView];
 
     // --- Header Section (Row 1) ---
-    // Top title & subtitle lines
     NSTextField *titleLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(46, viewHeight - 27, 170, 18)];
     titleLabel.stringValue = @"MicMirror";
     titleLabel.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
@@ -405,7 +485,6 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     subLabel.selectable = NO;
     [cardView addSubview:subLabel];
 
-    // Left App Icon
     NSImageView *iconView = [[NSImageView alloc] initWithFrame:NSMakeRect(14, viewHeight - 39, 24, 24)];
     NSImage *appIcon = [NSImage imageWithSystemSymbolName:@"waveform.circle.fill" accessibilityDescription:@"Logo"];
     if (appIcon) {
@@ -414,31 +493,30 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     }
     [cardView addSubview:iconView];
 
-    // GreenSwitch: Vertically centered directly between MicMirror (Y=-27) and Zero-Latency Sidetone (Y=-42)
     self.toggleSwitch = [[GreenSwitch alloc] initWithFrame:NSMakeRect(viewWidth - 52, viewHeight - 38, 38, 22)];
-    self.toggleSwitch.state = initialActive ? NSControlStateValueOn : NSControlStateValueOff;
-    [self.toggleSwitch updateColorsAnimated:NO];
+    self.toggleSwitch.isLocked = self.isLocked;
+    self.toggleSwitch.enabled = !self.isLocked;
+    self.toggleSwitch.state = (initialActive && !self.isLocked) ? NSControlStateValueOn : NSControlStateValueOff;
+    [self.toggleSwitch updateSwitchAnimated:NO];
     self.toggleSwitch.target = self;
     self.toggleSwitch.action = @selector(switchToggled:);
     [cardView addSubview:self.toggleSwitch];
 
-    // Hardware connection state label placed below Zero-Latency Sidetone
-    self.statusLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(46, viewHeight - 61, 200, 14)];
-    self.statusLabel.stringValue = @"● 3.5mm Headphone Jack Connected";
+    self.statusLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(46, viewHeight - 61, 220, 14)];
+    self.statusLabel.stringValue = @"Checking audio devices...";
     self.statusLabel.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
-    self.statusLabel.textColor = [NSColor systemGreenColor];
+    self.statusLabel.textColor = [NSColor secondaryLabelColor];
     self.statusLabel.bezeled = NO;
     self.statusLabel.drawsBackground = NO;
     self.statusLabel.editable = NO;
     self.statusLabel.selectable = NO;
     [cardView addSubview:self.statusLabel];
 
-    // Separator 1 (Divider 1 at Y = viewHeight - 72)
     NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(14, viewHeight - 72, viewWidth - 28, 1)];
     sep1.boxType = NSBoxSeparator;
     [cardView addSubview:sep1];
 
-    // --- Row 2: Buffer Preset (Span: 50px, from Y = -72 to Y = -122) ---
+    // --- Row 2: Buffer Preset ---
     self.bufferLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(14, viewHeight - 94, viewWidth - 28, 16)];
     self.bufferLabel.stringValue = [self formatBufferLabel:presetIdx];
     self.bufferLabel.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
@@ -454,19 +532,18 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     self.bufferSlider.maxValue = 6.0;
     self.bufferSlider.numberOfTickMarks = 7;
     self.bufferSlider.allowsTickMarkValuesOnly = YES;
-    self.bufferSlider.intValue = presetIdx;
+    self.bufferSlider.intValue = (int)((presetIdx <= 6) ? presetIdx : 2);
     self.bufferSlider.continuous = YES;
     self.bufferSlider.target = self;
     self.bufferSlider.action = @selector(bufferSliderChanged:);
     [cardView addSubview:self.bufferSlider];
 
-    // Separator 2 (Divider 2 at Y = viewHeight - 124)
     NSBox *sep2 = [[NSBox alloc] initWithFrame:NSMakeRect(14, viewHeight - 124, viewWidth - 28, 1)];
     sep2.boxType = NSBoxSeparator;
     [cardView addSubview:sep2];
 
-    // --- Row 3: Input Volume (Span: 50px, from Y = -124 to Y = -174) ---
-    int volPercent = (int)(initialVol * 100.0f);
+    // --- Row 3: Input Volume ---
+    int volPercent = (int)lroundf(initialVol * 100.0f);
     self.inputVolumeLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(14, viewHeight - 146, viewWidth - 28, 16)];
     self.inputVolumeLabel.stringValue = [NSString stringWithFormat:@"Input volume: %d%%", volPercent];
     self.inputVolumeLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
@@ -477,13 +554,11 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     self.inputVolumeLabel.selectable = NO;
     [cardView addSubview:self.inputVolumeLabel];
 
-    // Left mic icon
     NSImageView *micLow = [[NSImageView alloc] initWithFrame:NSMakeRect(14, viewHeight - 168, 14, 14)];
     NSImage *imgLow = [NSImage imageWithSystemSymbolName:@"mic" accessibilityDescription:nil];
     if (imgLow) { [imgLow setTemplate:YES]; micLow.image = imgLow; }
     [cardView addSubview:micLow];
 
-    // Input volume slider
     self.inputVolumeSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(32, viewHeight - 170, viewWidth - 66, 18)];
     self.inputVolumeSlider.minValue = 0.0;
     self.inputVolumeSlider.maxValue = 1.0;
@@ -493,18 +568,16 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     self.inputVolumeSlider.action = @selector(volumeSliderChanged:);
     [cardView addSubview:self.inputVolumeSlider];
 
-    // Right mic icon
     NSImageView *micHigh = [[NSImageView alloc] initWithFrame:NSMakeRect(viewWidth - 28, viewHeight - 168, 14, 14)];
     NSImage *imgHigh = [NSImage imageWithSystemSymbolName:@"mic.fill" accessibilityDescription:nil];
     if (imgHigh) { [imgHigh setTemplate:YES]; micHigh.image = imgHigh; }
     [cardView addSubview:micHigh];
 
-    // Separator 3 (Divider 3 at Y = viewHeight - 176)
     NSBox *sep3 = [[NSBox alloc] initWithFrame:NSMakeRect(14, viewHeight - 176, viewWidth - 28, 1)];
     sep3.boxType = NSBoxSeparator;
     [cardView addSubview:sep3];
 
-    // --- Row 4: Vocal Reverb (Span: 50px, from Y = -176 to Y = -226) ---
+    // --- Row 4: Vocal Reverb ---
     self.reverbLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(14, viewHeight - 198, viewWidth - 28, 16)];
     self.reverbLabel.stringValue = [self formatReverbLabel:initialWet];
     self.reverbLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
@@ -515,13 +588,11 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     self.reverbLabel.selectable = NO;
     [cardView addSubview:self.reverbLabel];
 
-    // Left spark/reverb icon
     NSImageView *verbLow = [[NSImageView alloc] initWithFrame:NSMakeRect(14, viewHeight - 220, 14, 14)];
     NSImage *imgVerbLow = [NSImage imageWithSystemSymbolName:@"sparkles" accessibilityDescription:nil];
     if (imgVerbLow) { [imgVerbLow setTemplate:YES]; verbLow.image = imgVerbLow; }
     [cardView addSubview:verbLow];
 
-    // Reverb slider (0.0 to 1.0)
     self.reverbSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(32, viewHeight - 222, viewWidth - 46, 18)];
     self.reverbSlider.minValue = 0.0;
     self.reverbSlider.maxValue = 1.0;
@@ -531,32 +602,32 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     self.reverbSlider.action = @selector(reverbSliderChanged:);
     [cardView addSubview:self.reverbSlider];
 
-    // Footer Separator + About + Quit rows inside containerView
+    // Footer Separator + About + Quit rows
     NSBox *footerSep = [[NSBox alloc] initWithFrame:NSMakeRect(14, footerHeight - 4.0, viewWidth - 28, 1)];
     footerSep.boxType = NSBoxSeparator;
     [containerView addSubview:footerSep];
 
-    PopoverRowButton *aboutBtn = [[PopoverRowButton alloc] initWithFrame:NSMakeRect(6, 31, viewWidth - 12, 24)
-                                                                   title:@"About MicMirror..."
-                                                                shortcut:@""];
-    aboutBtn.target = self;
-    aboutBtn.action = @selector(aboutClicked:);
-    [containerView addSubview:aboutBtn];
+    self.aboutButton = [[PopoverRowButton alloc] initWithFrame:NSMakeRect(6, 31, viewWidth - 12, 24)
+                                                         title:@"About MicMirror..."
+                                                      shortcut:@""];
+    self.aboutButton.target = self;
+    self.aboutButton.action = @selector(aboutClicked:);
+    [containerView addSubview:self.aboutButton];
 
-    PopoverRowButton *quitBtn = [[PopoverRowButton alloc] initWithFrame:NSMakeRect(6, 5, viewWidth - 12, 24)
-                                                                  title:@"Quit MicMirror"
-                                                               shortcut:@"⌘Q"];
-    quitBtn.target = self;
-    quitBtn.action = @selector(quitClicked:);
-    [containerView addSubview:quitBtn];
+    self.quitButton = [[PopoverRowButton alloc] initWithFrame:NSMakeRect(6, 5, viewWidth - 12, 24)
+                                                        title:@"Quit MicMirror"
+                                                     shortcut:@"⌘Q"];
+    self.quitButton.target = self;
+    self.quitButton.action = @selector(quitClicked:);
+    [containerView addSubview:self.quitButton];
 
     MicMirrorPopoverViewController *vc = [[MicMirrorPopoverViewController alloc] init];
     vc.view = containerView;
     __weak typeof(self) weakSelf = self;
     vc.onCancel = ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (strongSelf && strongSelf.popover.isShown) {
-            [strongSelf.popover performClose:nil];
+        if (strongSelf) {
+            [strongSelf closePopoverIfShown];
         }
     };
     vc.onQuitShortcut = ^{
@@ -569,18 +640,33 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     self.popover = [[NSPopover alloc] init];
     self.popover.contentViewController = vc;
     self.popover.contentSize = NSMakeSize(viewWidth, totalHeight);
-    self.popover.behavior = NSPopoverBehaviorTransient;
+    self.popover.behavior = NSPopoverBehaviorApplicationDefined;
     self.popover.animates = YES;
     self.popover.delegate = self;
 }
 
+- (void)closePopoverIfShown {
+    if (self.popover && self.popover.isShown) {
+        [self.popover performClose:nil];
+    }
+}
+
 - (void)togglePopover:(id)sender {
+    (void)sender;
     if (self.isQuitting) return;
     if (self.popover.isShown) {
-        [self.popover performClose:sender];
+        [self closePopoverIfShown];
     } else {
         NSStatusBarButton *button = self.statusItem.button;
         if (button) {
+            if (@available(macOS 14.0, *)) {
+                [NSApp activate];
+            } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+            }
             [self.popover showRelativeToRect:button.bounds ofView:button preferredEdge:NSRectEdgeMinY];
         }
     }
@@ -589,12 +675,13 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 - (void)installOutsideClickMonitor {
     [self removeOutsideClickMonitor];
     __weak typeof(self) weakSelf = self;
-    self.outsideClickMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)
+    NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+    self.outsideClickMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask
                                                                       handler:^(NSEvent *event) {
         (void)event;
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.popover.isShown) return;
-        [strongSelf.popover performClose:nil];
+        if (!strongSelf || strongSelf.isQuitting) return;
+        [strongSelf closePopoverIfShown];
     }];
 }
 
@@ -605,9 +692,21 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     }
 }
 
+- (void)applicationDidResignActive:(NSNotification *)notification {
+    (void)notification;
+    if (!self.isQuitting) {
+        [self closePopoverIfShown];
+    }
+}
+
 // NSPopoverDelegate: Called every time popover is about to show
 - (void)popoverWillShow:(NSNotification *)notification {
-    // Re-assert switch state and green track color on appearance
+    (void)notification;
+    self.aboutButton.isHovered = NO;
+    self.quitButton.isHovered = NO;
+    [self.aboutButton setNeedsDisplay:YES];
+    [self.quitButton setNeedsDisplay:YES];
+
     self.toggleSwitch.isLocked = self.isLocked;
     if (self.isLocked) {
         self.toggleSwitch.state = NSControlStateValueOff;
@@ -616,11 +715,12 @@ static const BufferPreset BUFFER_PRESETS[7] = {
         self.toggleSwitch.state = self.isActive ? NSControlStateValueOn : NSControlStateValueOff;
         self.toggleSwitch.enabled = YES;
     }
-    [self.toggleSwitch updateColorsAnimated:NO];
+    [self.toggleSwitch updateSwitchAnimated:NO];
     [self installOutsideClickMonitor];
 }
 
 - (void)popoverDidClose:(NSNotification *)notification {
+    (void)notification;
     [self removeOutsideClickMonitor];
 }
 
@@ -639,25 +739,64 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     }
 }
 
+- (void)cancelPendingPresetCommit {
+    if (self.pendingPresetBlock) {
+        dispatch_block_cancel(self.pendingPresetBlock);
+        self.pendingPresetBlock = nil;
+    }
+}
+
+- (void)commitBufferPreset:(int)idx {
+    if (self.isQuitting) return;
+    if (idx == self.lastCommittedPresetIdx) return;
+    self.lastCommittedPresetIdx = idx;
+    if (self.callbacks.on_buffer_preset_changed) {
+        self.callbacks.on_buffer_preset_changed((uint32_t)idx);
+    }
+}
+
 - (void)bufferSliderChanged:(NSSlider *)sender {
     if (self.isQuitting) return;
     int idx = sender.intValue;
     if (idx < 0) idx = 0;
     if (idx > 6) idx = 6;
 
-    self.bufferLabel.stringValue = [self formatBufferLabel:idx];
+    self.bufferLabel.stringValue = [self formatBufferLabel:(uint32_t)idx];
 
     NSEvent *event = [NSApp currentEvent];
-    BOOL isDragging = (event && event.type == NSEventTypeLeftMouseDragged);
-    if (!isDragging && self.callbacks.on_buffer_preset_changed) {
-        self.callbacks.on_buffer_preset_changed(idx);
+    if (event && (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseDragged)) {
+        // Never tear down / restart CoreAudio while user is actively dragging
+        [self cancelPendingPresetCommit];
+        return;
     }
+
+    if (event && event.type == NSEventTypeLeftMouseUp) {
+        [self cancelPendingPresetCommit];
+        [self commitBufferPreset:idx];
+        return;
+    }
+
+    // Keyboard or programmatic adjustment: debounce 150ms
+    [self cancelPendingPresetCommit];
+    __weak typeof(self) weakSelf = self;
+    dispatch_block_t block = dispatch_block_create(0, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.pendingPresetBlock = nil;
+        [strongSelf commitBufferPreset:idx];
+    });
+    self.pendingPresetBlock = block;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), block);
 }
 
 - (void)volumeSliderChanged:(NSSlider *)sender {
     if (self.isQuitting) return;
     float val = sender.floatValue;
-    int pct = (int)(val * 100.0f);
+    if (!isfinite(val)) return;
+    if (val < 0.0f) val = 0.0f;
+    if (val > 1.0f) val = 1.0f;
+
+    int pct = (int)lroundf(val * 100.0f);
     self.inputVolumeLabel.stringValue = [NSString stringWithFormat:@"Input volume: %d%%", pct];
 
     if (self.callbacks.on_input_volume_changed) {
@@ -668,6 +807,10 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 - (void)reverbSliderChanged:(NSSlider *)sender {
     if (self.isQuitting) return;
     float val = sender.floatValue;
+    if (!isfinite(val)) return;
+    if (val < 0.0f) val = 0.0f;
+    if (val > 1.0f) val = 1.0f;
+
     self.reverbLabel.stringValue = [self formatReverbLabel:val];
 
     if (self.callbacks.on_reverb_changed) {
@@ -676,28 +819,21 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 }
 
 - (void)aboutClicked:(id)sender {
-    if (self.popover.isShown) {
-        [self.popover performClose:nil];
-    }
+    (void)sender;
+    [self closePopoverIfShown];
     [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://github.com/hubert17/MicMirror"]];
 }
 
-- (void)performShutdown {
-    if (self.isQuitting) return;
-    self.isQuitting = YES;
-
-    if (self.pollTimer) {
-        [self.pollTimer invalidate];
-        self.pollTimer = nil;
-    }
+- (void)performImmediateUITeardown {
+    [self cancelPendingPresetCommit];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     [self removeOutsideClickMonitor];
 
-    if (self.popover && self.popover.isShown) {
-        [self.popover close];
-    }
-
-    if (self.callbacks.on_quit) {
-        self.callbacks.on_quit();
+    if (self.popover) {
+        self.popover.animates = NO;
+        if (self.popover.isShown) {
+            [self.popover close];
+        }
     }
 
     if (self.statusItem) {
@@ -707,47 +843,83 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 }
 
 - (void)quitClicked:(id)sender {
-    [self performShutdown];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [NSApp terminate:nil];
+    (void)sender;
+    if (self.isQuitting) return;
+    self.isQuitting = YES;
+
+    [self performImmediateUITeardown];
+
+    if (self.callbacks.on_begin_shutdown) {
+        self.callbacks.on_begin_shutdown();
+    }
+
+    // Hard 1.5s fail-safe exit in case AppKit termination ever stalls
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        _exit(0);
+    });
+
+    AppCallbacks cb = self.callbacks;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (cb.on_wait_shutdown) {
+            cb.on_wait_shutdown(400);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSApp terminate:nil];
+        });
     });
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
-    [self performShutdown];
+    (void)notification;
+    if (self.isQuitting) return;
+    self.isQuitting = YES;
+
+    [self performImmediateUITeardown];
+
+    if (self.callbacks.on_begin_shutdown) {
+        self.callbacks.on_begin_shutdown();
+    }
+    if (self.callbacks.on_wait_shutdown) {
+        self.callbacks.on_wait_shutdown(250);
+    }
 }
 
-- (void)updateHeadphoneState:(BOOL)connected deviceName:(const char *)name {
-    NSString *dName = (name && strlen(name) > 0) ? [NSString stringWithUTF8String:name] : @"3.5mm Headphone Jack";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.isQuitting) return;
-        self.isLocked = !connected;
-        self.currentDeviceDisplayName = dName;
-        self.toggleSwitch.isLocked = !connected;
-        if (connected) {
-            self.statusLabel.stringValue = [NSString stringWithFormat:@"● %@", dName];
-            self.statusLabel.textColor = [NSColor systemGreenColor];
-            self.toggleSwitch.enabled = YES;
-            self.toggleSwitch.state = self.isActive ? NSControlStateValueOn : NSControlStateValueOff;
+- (void)applyHeadphoneState:(BOOL)connected deviceName:(NSString *)dName {
+    if (self.isQuitting) return;
+
+    self.isLocked = !connected;
+    self.currentDeviceDisplayName = dName ?: @"";
+    self.toggleSwitch.isLocked = !connected;
+
+    if (connected) {
+        NSString *display = (dName.length > 0) ? dName : @"3.5mm Headphone Jack";
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"● %@", display];
+        self.statusLabel.textColor = [NSColor systemGreenColor];
+        self.toggleSwitch.enabled = YES;
+        self.toggleSwitch.state = self.isActive ? NSControlStateValueOn : NSControlStateValueOff;
+    } else {
+        if (dName.length > 0) {
+            self.statusLabel.stringValue = [NSString stringWithFormat:@"⚠️ %@", dName];
         } else {
             self.statusLabel.stringValue = @"⚠️ Auto-Muted (Plug in 3.5mm)";
-            self.statusLabel.textColor = [NSColor systemRedColor];
-            self.toggleSwitch.state = NSControlStateValueOff;
-            self.toggleSwitch.enabled = NO;
         }
-        [self.toggleSwitch updateColorsAnimated:NO];
-        [self updateStatusItemIcon];
-    });
+        self.statusLabel.textColor = [NSColor systemRedColor];
+        self.toggleSwitch.state = NSControlStateValueOff;
+        self.toggleSwitch.enabled = NO;
+    }
+    [self.toggleSwitch updateSwitchAnimated:NO];
+    [self updateStatusItemIcon];
 }
 
-- (void)updateActive:(BOOL)active {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.isQuitting) return;
-        self.isActive = active;
+- (void)applyActive:(BOOL)active {
+    if (self.isQuitting) return;
+    self.isActive = active;
+    if (!self.isLocked) {
         self.toggleSwitch.state = active ? NSControlStateValueOn : NSControlStateValueOff;
-        [self.toggleSwitch updateColorsAnimated:NO];
-        [self updateStatusItemIcon];
-    });
+        [self.toggleSwitch updateSwitchAnimated:NO];
+    }
+    [self updateStatusItemIcon];
 }
 
 @end
@@ -773,15 +945,26 @@ void micmirror_ui_init(
 }
 
 void micmirror_ui_set_headphone_state(bool connected, const char* _Nullable device_name) {
-    if (g_menuController) {
-        [g_menuController updateHeadphoneState:connected deviceName:device_name];
+    // Copy C string synchronously before dispatching to main queue
+    NSString *nameCopy = nil;
+    if (device_name != NULL && device_name[0] != '\0') {
+        nameCopy = [NSString stringWithUTF8String:device_name];
     }
+    BOOL isConnected = connected ? YES : NO;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_menuController) {
+            [g_menuController applyHeadphoneState:isConnected deviceName:nameCopy];
+        }
+    });
 }
 
 void micmirror_ui_set_active(bool active) {
-    if (g_menuController) {
-        [g_menuController updateActive:active];
-    }
+    BOOL isActive = active ? YES : NO;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_menuController) {
+            [g_menuController applyActive:isActive];
+        }
+    });
 }
 
 void micmirror_ui_run(void) {

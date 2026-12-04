@@ -5,9 +5,14 @@ mod audio;
 mod reverb;
 
 use anyhow::Result;
-use audio::{AudioEngine, HeadphoneState, DEFAULT_PRESET_INDEX};
+use audio::{
+    configure_coreaudio_background_runloop, AudioEngine, HeadphoneState, DEFAULT_PRESET_INDEX,
+};
 use log::{error, info};
 use std::ffi::CString;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 #[repr(C)]
 pub struct AppCallbacks {
@@ -15,8 +20,10 @@ pub struct AppCallbacks {
     pub on_buffer_preset_changed: extern "C" fn(u32),
     pub on_input_volume_changed: extern "C" fn(f32),
     pub on_reverb_changed: extern "C" fn(f32),
-    pub on_poll_devices: extern "C" fn(),
-    pub on_quit: extern "C" fn(),
+    pub on_system_sleep: extern "C" fn(),
+    pub on_system_wake: extern "C" fn(),
+    pub on_begin_shutdown: extern "C" fn(),
+    pub on_wait_shutdown: extern "C" fn(u32),
 }
 
 extern "C" {
@@ -31,57 +38,69 @@ extern "C" {
     fn micmirror_ui_run();
 }
 
-static mut GLOBAL_ENGINE: *mut AudioEngine = std::ptr::null_mut();
+static GLOBAL_ENGINE: OnceLock<Arc<AudioEngine>> = OnceLock::new();
+
+fn with_engine<F: FnOnce(&AudioEngine)>(op: F) {
+    if let Some(engine) = GLOBAL_ENGINE.get() {
+        let _ = catch_unwind(AssertUnwindSafe(|| op(engine.as_ref())));
+    }
+}
 
 extern "C" fn callback_toggle_active(active: bool) {
     info!("UI: Toggle active -> {}", active);
-    unsafe {
-        if !GLOBAL_ENGINE.is_null() {
-            (*GLOBAL_ENGINE).set_active(active);
-        }
-    }
+    with_engine(|eng| eng.set_active(active));
 }
 
 extern "C" fn callback_buffer_preset_changed(preset_idx: u32) {
     info!("UI: Buffer preset selected -> index {}", preset_idx);
-    unsafe {
-        if !GLOBAL_ENGINE.is_null() {
-            (*GLOBAL_ENGINE).set_buffer_preset(preset_idx as usize);
-        }
-    }
+    with_engine(|eng| eng.set_buffer_preset(preset_idx as usize));
 }
 
 extern "C" fn callback_input_volume_changed(volume: f32) {
-    unsafe {
-        if !GLOBAL_ENGINE.is_null() {
-            (*GLOBAL_ENGINE).set_input_volume(volume);
-        }
-    }
+    with_engine(|eng| eng.set_input_volume(volume));
 }
 
 extern "C" fn callback_reverb_changed(wet: f32) {
-    unsafe {
-        if !GLOBAL_ENGINE.is_null() {
-            (*GLOBAL_ENGINE).set_reverb_wet(wet);
-        }
-    }
+    with_engine(|eng| eng.set_reverb_wet(wet));
 }
 
-extern "C" fn callback_poll_devices() {
-    unsafe {
-        if !GLOBAL_ENGINE.is_null() {
-            (*GLOBAL_ENGINE).request_refresh_devices();
-        }
-    }
+extern "C" fn callback_system_sleep() {
+    with_engine(|eng| eng.suspend());
 }
 
-extern "C" fn callback_quit() {
-    info!("UI: Quit selected");
-    unsafe {
-        if !GLOBAL_ENGINE.is_null() {
-            (*GLOBAL_ENGINE).shutdown();
-            GLOBAL_ENGINE = std::ptr::null_mut();
+extern "C" fn callback_system_wake() {
+    with_engine(|eng| eng.resume());
+}
+
+extern "C" fn callback_begin_shutdown() {
+    info!("UI: Begin non-blocking shutdown");
+    with_engine(|eng| eng.begin_shutdown());
+}
+
+extern "C" fn callback_wait_shutdown(timeout_ms: u32) {
+    with_engine(|eng| {
+        eng.wait_shutdown(Duration::from_millis(timeout_ms as u64));
+    });
+}
+
+fn push_headphone_state_to_ui(headphone_state: &HeadphoneState) {
+    let (connected, status_msg): (bool, Option<CString>) = match headphone_state {
+        HeadphoneState::Connected(name) => {
+            let clean: String = name.chars().filter(|&c| c != '\0').collect();
+            (true, CString::new(clean).ok())
         }
+        HeadphoneState::NoMicrophone(_) => (
+            false,
+            CString::new("No Microphone Detected").ok(),
+        ),
+        HeadphoneState::DisconnectedSpeakersDetected(_) | HeadphoneState::NotFound => (false, None),
+    };
+
+    unsafe {
+        micmirror_ui_set_headphone_state(
+            connected,
+            status_msg.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        );
     }
 }
 
@@ -89,75 +108,54 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     info!("Starting MicMirror - Apple Silicon Ultra-Low Latency Sidetone");
 
-    // Default: SoX Baseline (In 32f / Out 128f)
+    // Decouple CoreAudio HAL notifications from AppKit's Main RunLoop before any CoreAudio calls
+    configure_coreaudio_background_runloop();
+
     let initial_preset = DEFAULT_PRESET_INDEX;
-    // Leak the Box to ensure the engine lives for the entire process lifetime.
-    // micmirror_ui_run() calls [NSApp run] which never returns.
-    let engine = Box::leak(Box::new(
-        match AudioEngine::new(
-            initial_preset,
-            Box::new(|headphone_state| {
-                let connected = matches!(headphone_state, HeadphoneState::Connected(_));
-                let c_name = match headphone_state {
-                    HeadphoneState::Connected(name) => {
-                        Some(CString::new(name.replace('\0', "")).unwrap_or_default())
-                    }
-                    _ => None,
-                };
-                unsafe {
-                    micmirror_ui_set_headphone_state(
-                        connected,
-                        c_name.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-                    );
-                }
-            }),
-        ) {
-            Ok(eng) => eng,
-            Err(err) => {
-                error!("Failed to initialize audio engine: {:#}", err);
-                std::process::exit(1);
-            }
-        },
-    ));
-
-    let is_active = engine.is_active();
-    let initial_vol = engine.get_input_volume();
-    let initial_reverb = engine.get_reverb_wet();
-    let initial_info = engine.device_info().clone();
-    let is_headphone_connected = matches!(initial_info.headphone_state, HeadphoneState::Connected(_));
-
-    unsafe {
-        GLOBAL_ENGINE = engine as *mut AudioEngine;
-    }
+    let initial_vol = 0.75f32;
+    let initial_reverb = 0.0f32;
+    let initial_active = true;
 
     let callbacks = AppCallbacks {
         on_toggle_active: callback_toggle_active,
         on_buffer_preset_changed: callback_buffer_preset_changed,
         on_input_volume_changed: callback_input_volume_changed,
         on_reverb_changed: callback_reverb_changed,
-        on_poll_devices: callback_poll_devices,
-        on_quit: callback_quit,
+        on_system_sleep: callback_system_sleep,
+        on_system_wake: callback_system_wake,
+        on_begin_shutdown: callback_begin_shutdown,
+        on_wait_shutdown: callback_wait_shutdown,
     };
 
-    // Initialize native Cocoa menu bar UI
+    // Initialize native Cocoa menu bar UI on the Main Thread BEFORE starting AudioControl thread
     unsafe {
         micmirror_ui_init(
             callbacks,
             initial_preset as u32,
             initial_vol,
             initial_reverb,
-            is_active,
+            initial_active,
         );
-
-        let c_name = match &initial_info.headphone_state {
-            HeadphoneState::Connected(name) => Some(CString::new(name.replace('\0', "")).unwrap_or_default()),
-            _ => None,
-        };
-        micmirror_ui_set_headphone_state(
-            is_headphone_connected,
-            c_name.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-        );
+        // Start in locked/checking state until async AudioControl thread reports initial device status
+        micmirror_ui_set_headphone_state(false, std::ptr::null());
     }
+
+    let engine = match AudioEngine::new(
+        initial_preset,
+        Box::new(|headphone_state| {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                push_headphone_state_to_ui(headphone_state);
+            }));
+        }),
+    ) {
+        Ok(eng) => Arc::new(eng),
+        Err(err) => {
+            error!("Failed to initialize audio engine: {:#}", err);
+            std::process::exit(1);
+        }
+    };
+
+    let _ = GLOBAL_ENGINE.set(engine);
 
     // Enter macOS AppKit main run loop
     unsafe {

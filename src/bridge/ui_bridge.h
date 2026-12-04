@@ -13,8 +13,10 @@ typedef struct {
     void (* _Nonnull on_buffer_preset_changed)(uint32_t index);
     void (* _Nonnull on_input_volume_changed)(float volume);
     void (* _Nonnull on_reverb_changed)(float wet);
-    void (* _Nonnull on_poll_devices)(void);
-    void (* _Nonnull on_quit)(void);
+    void (* _Nonnull on_system_sleep)(void);
+    void (* _Nonnull on_system_wake)(void);
+    void (* _Nonnull on_begin_shutdown)(void);
+    void (* _Nonnull on_wait_shutdown)(uint32_t timeout_ms);
 } AppCallbacks;
 
 // Initialize the native AppKit menu bar UI

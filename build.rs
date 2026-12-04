@@ -7,11 +7,14 @@ fn main() {
         cc::Build::new()
             .file("src/bridge/ui_bridge.m")
             .flag("-fobjc-arc")
+            .flag("-Wall")
+            .flag("-Wextra")
             .compile("micmirror_ui");
 
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=QuartzCore");
         println!("cargo:rustc-link-lib=framework=CoreAudio");
         println!("cargo:rustc-link-lib=framework=AudioToolbox");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
     }
 }
