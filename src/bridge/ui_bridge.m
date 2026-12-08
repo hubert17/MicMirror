@@ -1,6 +1,9 @@
 #import <AppKit/AppKit.h>
+#import <IOKit/ps/IOPSKeys.h>
+#import <IOKit/ps/IOPowerSources.h>
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
+#include <string.h>
 #include <unistd.h>
 #include "ui_bridge.h"
 
@@ -301,6 +304,8 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 @property (nonatomic, strong) NSTextField *inputVolumeLabel;
 @property (nonatomic, strong) NSSlider *reverbSlider;
 @property (nonatomic, strong) NSTextField *reverbLabel;
+@property (nonatomic, strong) NSSlider *humFilterSlider;
+@property (nonatomic, strong) NSTextField *humFilterLabel;
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) PopoverRowButton *aboutButton;
 @property (nonatomic, strong) PopoverRowButton *quitButton;
@@ -308,6 +313,8 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 @property (nonatomic, strong) NSImage *inactiveStatusImage;
 @property (nonatomic, copy) dispatch_block_t pendingPresetBlock;
 @property (nonatomic, assign) int lastCommittedPresetIdx;
+@property (nonatomic, assign) uint32_t detectedMainsHz;
+@property (nonatomic, assign) int lastCommittedHumFilterMode;
 @property (nonatomic, assign) AppCallbacks callbacks;
 @property (nonatomic, assign) BOOL isLocked;
 @property (nonatomic, assign) BOOL isActive;
@@ -321,6 +328,8 @@ static const BufferPreset BUFFER_PRESETS[7] = {
                initialPresetIndex:(uint32_t)presetIdx
                   initialInputVol:(float)initialVol
                  initialReverbWet:(float)initialWet
+             initialHumFilterMode:(uint32_t)initialHumMode
+                   initialMainsHz:(uint32_t)initialMainsHz
                     initialActive:(BOOL)initialActive {
     self = [super init];
     if (self) {
@@ -329,12 +338,18 @@ static const BufferPreset BUFFER_PRESETS[7] = {
         _isActive = initialActive;
         _isQuitting = NO;
         _lastCommittedPresetIdx = (presetIdx <= 6) ? (int)presetIdx : 2;
+        _detectedMainsHz = (initialMainsHz == 50) ? 50 : 60;
+        _lastCommittedHumFilterMode = (initialHumMode <= 4) ? (int)initialHumMode : 0;
         _currentDeviceDisplayName = @"";
 
         _activeStatusImage = [self createStatusBarBadgeImageActive:YES];
         _inactiveStatusImage = [self createStatusBarBadgeImageActive:NO];
 
-        [self setupUIWithPresetIndex:presetIdx initialVol:initialVol initialWet:initialWet active:initialActive];
+        [self setupUIWithPresetIndex:presetIdx
+                          initialVol:initialVol
+                          initialWet:initialWet
+                  initialHumFilterMode:(uint32_t)_lastCommittedHumFilterMode
+                              active:initialActive];
 
         // Subscribe to macOS sleep/wake so CoreAudio streams pause and re-sync cleanly
         NSNotificationCenter *wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
@@ -443,7 +458,27 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     return [NSString stringWithFormat:@"Buffer: %u frames [%s]", p.in_frames, p.tag];
 }
 
-- (void)setupUIWithPresetIndex:(uint32_t)presetIdx initialVol:(float)initialVol initialWet:(float)initialWet active:(BOOL)initialActive {
+- (NSString *)formatHumFilterLabel:(uint32_t)mode {
+    switch (mode) {
+        case 1:
+            return @"Hum Filter: Low-Cut [80 Hz]";
+        case 2:
+            return [NSString stringWithFormat:@"Hum Filter: Auto [%u Hz]", (self.detectedMainsHz == 50) ? 50u : 60u];
+        case 3:
+            return @"Hum Filter: 50 Hz";
+        case 4:
+            return @"Hum Filter: 60 Hz";
+        case 0:
+        default:
+            return @"Hum Filter: Off";
+    }
+}
+
+- (void)setupUIWithPresetIndex:(uint32_t)presetIdx
+                    initialVol:(float)initialVol
+                    initialWet:(float)initialWet
+          initialHumFilterMode:(uint32_t)initialHumMode
+                        active:(BOOL)initialActive {
     // 1. Status Bar Item
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
     [self updateStatusItemIcon];
@@ -456,7 +491,7 @@ static const BufferPreset BUFFER_PRESETS[7] = {
 
     // 2. Popover and Custom Card Container
     CGFloat viewWidth = 280.0;
-    CGFloat viewHeight = 232.0;
+    CGFloat viewHeight = 284.0;
     CGFloat footerHeight = 62.0;
     CGFloat totalHeight = viewHeight + footerHeight;
 
@@ -601,6 +636,33 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     self.reverbSlider.target = self;
     self.reverbSlider.action = @selector(reverbSliderChanged:);
     [cardView addSubview:self.reverbSlider];
+
+    NSBox *sep4 = [[NSBox alloc] initWithFrame:NSMakeRect(14, viewHeight - 228, viewWidth - 28, 1)];
+    sep4.boxType = NSBoxSeparator;
+    [cardView addSubview:sep4];
+
+    // --- Row 5: Hum Filter ---
+    uint32_t clampedHumMode = (initialHumMode <= 4) ? initialHumMode : 0;
+    self.humFilterLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(14, viewHeight - 250, viewWidth - 28, 16)];
+    self.humFilterLabel.stringValue = [self formatHumFilterLabel:clampedHumMode];
+    self.humFilterLabel.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+    self.humFilterLabel.textColor = [NSColor labelColor];
+    self.humFilterLabel.bezeled = NO;
+    self.humFilterLabel.drawsBackground = NO;
+    self.humFilterLabel.editable = NO;
+    self.humFilterLabel.selectable = NO;
+    [cardView addSubview:self.humFilterLabel];
+
+    self.humFilterSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(14, viewHeight - 272, viewWidth - 28, 18)];
+    self.humFilterSlider.minValue = 0.0;
+    self.humFilterSlider.maxValue = 4.0;
+    self.humFilterSlider.numberOfTickMarks = 5;
+    self.humFilterSlider.allowsTickMarkValuesOnly = YES;
+    self.humFilterSlider.intValue = (int)clampedHumMode;
+    self.humFilterSlider.continuous = YES;
+    self.humFilterSlider.target = self;
+    self.humFilterSlider.action = @selector(humFilterSliderChanged:);
+    [cardView addSubview:self.humFilterSlider];
 
     // Footer Separator + About + Quit rows
     NSBox *footerSep = [[NSBox alloc] initWithFrame:NSMakeRect(14, footerHeight - 4.0, viewWidth - 28, 1)];
@@ -818,6 +880,22 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     }
 }
 
+- (void)humFilterSliderChanged:(NSSlider *)sender {
+    if (self.isQuitting) return;
+    int mode = sender.intValue;
+    if (mode < 0) mode = 0;
+    if (mode > 4) mode = 4;
+
+    self.humFilterLabel.stringValue = [self formatHumFilterLabel:(uint32_t)mode];
+
+    if (mode != self.lastCommittedHumFilterMode) {
+        self.lastCommittedHumFilterMode = mode;
+        if (self.callbacks.on_hum_filter_changed) {
+            self.callbacks.on_hum_filter_changed((uint32_t)mode);
+        }
+    }
+}
+
 - (void)aboutClicked:(id)sender {
     (void)sender;
     [self closePopoverIfShown];
@@ -922,6 +1000,14 @@ static const BufferPreset BUFFER_PRESETS[7] = {
     [self updateStatusItemIcon];
 }
 
+- (void)applyDetectedMainsHz:(uint32_t)hz {
+    if (self.isQuitting) return;
+    self.detectedMainsHz = (hz == 50) ? 50 : 60;
+    if (self.lastCommittedHumFilterMode == 2) {
+        self.humFilterLabel.stringValue = [self formatHumFilterLabel:2];
+    }
+}
+
 @end
 
 static MicMirrorMenuController *g_menuController = nil;
@@ -931,6 +1017,8 @@ void micmirror_ui_init(
     uint32_t initial_preset_idx,
     float initial_input_vol,
     float initial_reverb_wet,
+    uint32_t initial_hum_filter_mode,
+    uint32_t initial_mains_hz,
     bool initial_active
 ) {
     [NSApplication sharedApplication];
@@ -940,8 +1028,70 @@ void micmirror_ui_init(
                                                        initialPresetIndex:initial_preset_idx
                                                           initialInputVol:initial_input_vol
                                                          initialReverbWet:initial_reverb_wet
+                                                     initialHumFilterMode:initial_hum_filter_mode
+                                                           initialMainsHz:initial_mains_hz
                                                             initialActive:initial_active];
     [NSApp setDelegate:g_menuController];
+}
+
+bool micmirror_platform_has_internal_battery(void) {
+    bool has_battery = false;
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    if (!info) {
+        return false;
+    }
+    CFArrayRef list = IOPSCopyPowerSourcesList(info);
+    if (list) {
+        CFIndex count = CFArrayGetCount(list);
+        for (CFIndex i = 0; i < count; i++) {
+            CFTypeRef ps = CFArrayGetValueAtIndex(list, i);
+            CFDictionaryRef desc = IOPSGetPowerSourceDescription(info, ps);
+            if (desc) {
+                CFTypeRef type = CFDictionaryGetValue(desc, CFSTR(kIOPSTypeKey));
+                if (type && CFGetTypeID(type) == CFStringGetTypeID() &&
+                    CFEqual(type, CFSTR(kIOPSInternalBatteryType))) {
+                    has_battery = true;
+                    break;
+                }
+            }
+        }
+        CFRelease(list);
+    }
+    CFRelease(info);
+    return has_battery;
+}
+
+void micmirror_platform_region_code(char * _Nonnull out_buf, size_t buf_len) {
+    if (!out_buf || buf_len == 0) return;
+    out_buf[0] = '\0';
+
+    @autoreleasepool {
+        NSLocale *locale = [NSLocale currentLocale];
+        NSString *code = nil;
+        if (@available(macOS 14.0, *)) {
+            code = locale.regionCode;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            code = [locale objectForKey:NSLocaleCountryCode];
+#pragma clang diagnostic pop
+        }
+        if (code && code.length > 0) {
+            const char *utf8 = code.UTF8String;
+            if (utf8) {
+                strncpy(out_buf, utf8, buf_len - 1);
+                out_buf[buf_len - 1] = '\0';
+            }
+        }
+    }
+}
+
+void micmirror_ui_set_detected_mains_hz(uint32_t hz) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_menuController) {
+            [g_menuController applyDetectedMainsHz:hz];
+        }
+    });
 }
 
 void micmirror_ui_set_headphone_state(bool connected, const char* _Nullable device_name) {

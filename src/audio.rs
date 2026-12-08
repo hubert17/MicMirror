@@ -1,3 +1,4 @@
+use crate::filter::{HumDetector, HumFilterMode, MainsFrequency, NoiseFilter};
 use crate::reverb::Freeverb;
 use anyhow::{anyhow, Context, Result};
 use coreaudio_sys as sys;
@@ -7,7 +8,7 @@ use std::ffi::CStr;
 use std::mem;
 use std::os::raw::{c_char, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::{self, JoinHandle};
@@ -100,6 +101,7 @@ enum AudioCommand {
 }
 
 pub type HeadphoneChangeCallback = Box<dyn Fn(&HeadphoneState) + Send + 'static>;
+pub type MainsHzChangeCallback = Box<dyn Fn(MainsFrequency) + Send + 'static>;
 
 struct ListenerNotifier {
     refresh_pending: Arc<AtomicBool>,
@@ -115,6 +117,9 @@ pub struct AudioEngine {
     shutting_down: Arc<AtomicBool>,
     input_volume_bits: Arc<AtomicU32>, // f32 stored as u32 bits (0.0 to 1.5)
     reverb_wet_bits: Arc<AtomicU32>,   // f32 stored as u32 bits (0.0 to 1.0)
+    hum_filter_mode: Arc<AtomicU8>,
+    #[allow(dead_code)]
+    detected_mains_hz: Arc<AtomicU8>,
     #[allow(dead_code)]
     refresh_pending: Arc<AtomicBool>,
 }
@@ -122,7 +127,10 @@ pub struct AudioEngine {
 impl AudioEngine {
     pub fn new(
         initial_preset_index: usize,
+        initial_hum_filter: HumFilterMode,
+        initial_mains_hz: MainsFrequency,
         on_headphone_change: HeadphoneChangeCallback,
+        on_mains_hz_change: MainsHzChangeCallback,
     ) -> Result<Self> {
         configure_coreaudio_background_runloop();
 
@@ -131,6 +139,8 @@ impl AudioEngine {
         let shutting_down = Arc::new(AtomicBool::new(false));
         let input_volume_bits = Arc::new(AtomicU32::new(0.75f32.to_bits()));
         let reverb_wet_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let hum_filter_mode = Arc::new(AtomicU8::new(initial_hum_filter as u8));
+        let detected_mains_hz = Arc::new(AtomicU8::new(initial_mains_hz as u8));
         let refresh_pending = Arc::new(AtomicBool::new(false));
 
         let preset_idx = initial_preset_index.min(BUFFER_PRESETS.len() - 1);
@@ -153,6 +163,10 @@ impl AudioEngine {
             safety_lockout: safety_lockout.clone(),
             input_volume_bits: input_volume_bits.clone(),
             reverb_wet_bits: reverb_wet_bits.clone(),
+            hum_filter_mode: hum_filter_mode.clone(),
+            detected_mains_hz: detected_mains_hz.clone(),
+            last_notified_mains_hz: initial_mains_hz,
+            on_mains_hz_change,
             current_preset_index: preset_idx,
             last_notified_state: None,
             on_headphone_change,
@@ -188,13 +202,15 @@ impl AudioEngine {
                 // Initial async device discovery and stream setup (never blocks UI thread)
                 worker.refresh_devices_safely();
 
+                let poll_interval = Duration::from_secs(1);
                 let watchdog_interval = Duration::from_secs(3);
+                let mut last_watchdog = Instant::now();
                 loop {
                     if shutting_down_clone.load(Ordering::Acquire) {
                         break;
                     }
 
-                    let first_cmd = match rx.recv_timeout(watchdog_interval) {
+                    let first_cmd = match rx.recv_timeout(poll_interval) {
                         Ok(cmd) => Some(cmd),
                         Err(RecvTimeoutError::Timeout) => None,
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -250,9 +266,18 @@ impl AudioEngine {
                     if do_refresh {
                         pending_clone.store(false, Ordering::SeqCst);
                         worker.refresh_devices_safely();
-                    } else if was_timeout && !worker.suspended {
+                        last_watchdog = Instant::now();
+                    } else if was_timeout
+                        && !worker.suspended
+                        && last_watchdog.elapsed() >= watchdog_interval
+                    {
                         // Watchdog tick: check if active devices died or render callbacks errored
                         worker.watchdog_check();
+                        last_watchdog = Instant::now();
+                    }
+
+                    if !worker.suspended {
+                        worker.sync_detected_mains_hz();
                     }
 
                     if let Some(idx) = pending_preset {
@@ -279,6 +304,8 @@ impl AudioEngine {
             shutting_down,
             input_volume_bits,
             reverb_wet_bits,
+            hum_filter_mode,
+            detected_mains_hz,
             refresh_pending,
         })
     }
@@ -313,6 +340,10 @@ impl AudioEngine {
     #[allow(dead_code)]
     pub fn get_reverb_wet(&self) -> f32 {
         f32::from_bits(self.reverb_wet_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_hum_filter_mode(&self, mode: HumFilterMode) {
+        self.hum_filter_mode.store(mode as u8, Ordering::Relaxed);
     }
 
     pub fn set_active(&self, active: bool) {
@@ -418,6 +449,10 @@ struct AudioWorker {
     safety_lockout: Arc<AtomicBool>,
     input_volume_bits: Arc<AtomicU32>,
     reverb_wet_bits: Arc<AtomicU32>,
+    hum_filter_mode: Arc<AtomicU8>,
+    detected_mains_hz: Arc<AtomicU8>,
+    last_notified_mains_hz: MainsFrequency,
+    on_mains_hz_change: MainsHzChangeCallback,
     current_preset_index: usize,
     last_notified_state: Option<HeadphoneState>,
     on_headphone_change: HeadphoneChangeCallback,
@@ -429,6 +464,15 @@ struct AudioWorker {
 }
 
 impl AudioWorker {
+    fn sync_detected_mains_hz(&mut self) {
+        let hz = MainsFrequency::from_u8(self.detected_mains_hz.load(Ordering::Acquire));
+        if hz != self.last_notified_mains_hz {
+            self.last_notified_mains_hz = hz;
+            info!("Acoustic hum detector locked to {} Hz", hz as u8);
+            (self.on_mains_hz_change)(hz);
+        }
+    }
+
     fn stop_streams(&mut self) {
         self.device_listeners.clear();
         // Stop input before output so producer stops pushing first
@@ -479,6 +523,8 @@ impl AudioWorker {
             producer,
             self.input_volume_bits.clone(),
             self.reverb_wet_bits.clone(),
+            self.hum_filter_mode.clone(),
+            self.detected_mains_hz.clone(),
             self.is_active.clone(),
             self.safety_lockout.clone(),
             output_started,
@@ -872,12 +918,16 @@ struct InputCallbackState {
     producer: Producer<[f32; 2]>,
     volume_bits: Arc<AtomicU32>,
     reverb_wet_bits: Arc<AtomicU32>,
+    hum_filter_mode: Arc<AtomicU8>,
+    detected_mains_hz: Arc<AtomicU8>,
     is_active: Arc<AtomicBool>,
     safety_lockout: Arc<AtomicBool>,
     output_started: Arc<AtomicBool>,
     stopping: AtomicBool,
     error_count: AtomicU32,
     was_active: bool,
+    noise_filter: NoiseFilter,
+    hum_detector: HumDetector,
     reverb: Freeverb,
 }
 
@@ -898,6 +948,8 @@ impl HalInputUnit {
         producer: Producer<[f32; 2]>,
         volume_bits: Arc<AtomicU32>,
         reverb_wet_bits: Arc<AtomicU32>,
+        hum_filter_mode: Arc<AtomicU8>,
+        detected_mains_hz: Arc<AtomicU8>,
         is_active: Arc<AtomicBool>,
         safety_lockout: Arc<AtomicBool>,
         output_started: Arc<AtomicBool>,
@@ -993,6 +1045,8 @@ impl HalInputUnit {
                 "MaximumFramesPerSlice(Input)",
             )?;
 
+            let initial_mode = HumFilterMode::from_u8(hum_filter_mode.load(Ordering::Relaxed));
+            let initial_hz = MainsFrequency::from_u8(detected_mains_hz.load(Ordering::Relaxed));
             let state = Box::new(InputCallbackState {
                 unit,
                 channels: channels as usize,
@@ -1000,12 +1054,16 @@ impl HalInputUnit {
                 producer,
                 volume_bits,
                 reverb_wet_bits,
+                hum_filter_mode,
+                detected_mains_hz,
                 is_active,
                 safety_lockout,
                 output_started,
                 stopping: AtomicBool::new(false),
                 error_count: AtomicU32::new(0),
                 was_active: false,
+                noise_filter: NoiseFilter::new(target_sample_rate, initial_mode, initial_hz),
+                hum_detector: HumDetector::new(target_sample_rate),
                 reverb: Freeverb::new(target_sample_rate),
             });
             let state_ptr = Box::into_raw(state);
@@ -1133,6 +1191,7 @@ unsafe extern "C" fn input_render_callback(
         && !state.safety_lockout.load(Ordering::Relaxed);
     if !active {
         if state.was_active {
+            state.noise_filter.reset();
             state.reverb.reset();
             state.was_active = false;
         }
@@ -1184,6 +1243,10 @@ unsafe extern "C" fn input_render_callback(
     let wet = f32::from_bits(state.reverb_wet_bits.load(Ordering::Relaxed));
     state.reverb.set_reverb_amount(wet);
 
+    let mode = HumFilterMode::from_u8(state.hum_filter_mode.load(Ordering::Relaxed));
+    let auto_hz = MainsFrequency::from_u8(state.detected_mains_hz.load(Ordering::Relaxed));
+    state.noise_filter.set_config(mode, auto_hz);
+
     let data = &state.scratch[..actual_samples];
     let channels = state.channels;
 
@@ -1197,7 +1260,14 @@ unsafe extern "C" fn input_render_callback(
         };
 
         let clean_mono = if raw_mono.is_finite() { raw_mono } else { 0.0 };
-        let scaled_sample = clean_mono * volume;
+        if mode == HumFilterMode::HumAuto {
+            if let Some(locked_hz) = state.hum_detector.push_sample(clean_mono) {
+                state.detected_mains_hz.store(locked_hz as u8, Ordering::Release);
+                state.noise_filter.set_config(mode, locked_hz);
+            }
+        }
+        let filtered_mono = state.noise_filter.process(clean_mono);
+        let scaled_sample = filtered_mono * volume;
         let (out_l, out_r) = state.reverb.process(scaled_sample);
 
         let _ = state.producer.push([out_l, out_r]);
@@ -2289,11 +2359,14 @@ mod tests {
 
         let engine = AudioEngine::new(
             DEFAULT_PRESET_INDEX,
+            HumFilterMode::HumAuto,
+            MainsFrequency::Hz60,
             Box::new(move |state| {
                 if let Ok(mut list) = updates_clone.lock() {
                     list.push(state.clone());
                 }
             }),
+            Box::new(|_| {}),
         )
         .expect("AudioEngine::new must never fail even if hardware changes");
 
@@ -2305,6 +2378,7 @@ mod tests {
             engine.set_active(i % 2 == 0);
             engine.set_input_volume((i as f32) * 0.02);
             engine.set_reverb_wet((i as f32) * 0.01);
+            engine.set_hum_filter_mode(HumFilterMode::from_u8((i % 5) as u8));
         }
         engine.set_input_volume(f32::NAN);
         engine.set_input_volume(f32::INFINITY);

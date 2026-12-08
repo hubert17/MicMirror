@@ -2,14 +2,19 @@
 compile_error!("MicMirror is exclusively engineered for Apple Silicon macOS (aarch64-apple-darwin).");
 
 mod audio;
+mod filter;
 mod reverb;
 
 use anyhow::Result;
 use audio::{
     configure_coreaudio_background_runloop, AudioEngine, HeadphoneState, DEFAULT_PRESET_INDEX,
 };
+use filter::{
+    default_mode_for_platform, mains_hz_for_region_code, HumFilterMode, MainsFrequency,
+};
 use log::{error, info};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -20,6 +25,7 @@ pub struct AppCallbacks {
     pub on_buffer_preset_changed: extern "C" fn(u32),
     pub on_input_volume_changed: extern "C" fn(f32),
     pub on_reverb_changed: extern "C" fn(f32),
+    pub on_hum_filter_changed: extern "C" fn(u32),
     pub on_system_sleep: extern "C" fn(),
     pub on_system_wake: extern "C" fn(),
     pub on_begin_shutdown: extern "C" fn(),
@@ -32,9 +38,14 @@ extern "C" {
         initial_preset_idx: u32,
         initial_input_vol: f32,
         initial_reverb_wet: f32,
+        initial_hum_filter_mode: u32,
+        initial_mains_hz: u32,
         initial_active: bool,
     );
-    fn micmirror_ui_set_headphone_state(connected: bool, device_name: *const std::os::raw::c_char);
+    fn micmirror_platform_has_internal_battery() -> bool;
+    fn micmirror_platform_region_code(out_buf: *mut c_char, buf_len: usize);
+    fn micmirror_ui_set_headphone_state(connected: bool, device_name: *const c_char);
+    fn micmirror_ui_set_detected_mains_hz(hz: u32);
     fn micmirror_ui_run();
 }
 
@@ -62,6 +73,12 @@ extern "C" fn callback_input_volume_changed(volume: f32) {
 
 extern "C" fn callback_reverb_changed(wet: f32) {
     with_engine(|eng| eng.set_reverb_wet(wet));
+}
+
+extern "C" fn callback_hum_filter_changed(mode: u32) {
+    let parsed = HumFilterMode::from_u8(mode as u8);
+    info!("UI: Hum filter mode -> {:?}", parsed);
+    with_engine(|eng| eng.set_hum_filter_mode(parsed));
 }
 
 extern "C" fn callback_system_sleep() {
@@ -116,11 +133,28 @@ fn main() -> Result<()> {
     let initial_reverb = 0.0f32;
     let initial_active = true;
 
+    let has_battery = unsafe { micmirror_platform_has_internal_battery() };
+    let mut region_buf = [0 as c_char; 16];
+    unsafe {
+        micmirror_platform_region_code(region_buf.as_mut_ptr(), region_buf.len());
+    }
+    let region_code = unsafe { CStr::from_ptr(region_buf.as_ptr()) }.to_str().ok();
+    let initial_hum_filter = default_mode_for_platform(has_battery);
+    let initial_mains_hz = mains_hz_for_region_code(region_code);
+    info!(
+        "Platform defaults: has_internal_battery={}, region={:?} -> hum_filter={:?}, mains={} Hz",
+        has_battery,
+        region_code.unwrap_or(""),
+        initial_hum_filter,
+        initial_mains_hz as u8
+    );
+
     let callbacks = AppCallbacks {
         on_toggle_active: callback_toggle_active,
         on_buffer_preset_changed: callback_buffer_preset_changed,
         on_input_volume_changed: callback_input_volume_changed,
         on_reverb_changed: callback_reverb_changed,
+        on_hum_filter_changed: callback_hum_filter_changed,
         on_system_sleep: callback_system_sleep,
         on_system_wake: callback_system_wake,
         on_begin_shutdown: callback_begin_shutdown,
@@ -134,6 +168,8 @@ fn main() -> Result<()> {
             initial_preset as u32,
             initial_vol,
             initial_reverb,
+            initial_hum_filter as u32,
+            initial_mains_hz as u32,
             initial_active,
         );
         // Start in locked/checking state until async AudioControl thread reports initial device status
@@ -142,9 +178,16 @@ fn main() -> Result<()> {
 
     let engine = match AudioEngine::new(
         initial_preset,
+        initial_hum_filter,
+        initial_mains_hz,
         Box::new(|headphone_state| {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 push_headphone_state_to_ui(headphone_state);
+            }));
+        }),
+        Box::new(|hz: MainsFrequency| {
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                micmirror_ui_set_detected_mains_hz(hz as u32);
             }));
         }),
     ) {
